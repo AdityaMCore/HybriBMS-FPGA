@@ -1,53 +1,152 @@
 # HybriBMS-FPGA
-HybriBMS-FPGANeural-Adapted Unscented Kalman Filtering with a Quantized 1D-CNN Accelerator on FPGA for Real-Time Lithium-Ion State-of-Charge EstimationA hardware/software co-designed, bounded-adaptation battery state estimator bridging interpretable physics-based filtering with low-energy quantized edge intelligence.Overview •
-Architecture •
-Datasets & Splits •
-Methodology & Baselines •
-Roadmap •
-Repository Structure📌 OverviewAccurate State-of-Charge (SoC) estimation is foundational to safe, efficient lithium-ion battery management systems (BMS). However, classical and data-driven approaches face complementary failure modes:Model-Based Filters (e.g., UKF): Physically interpretable and capable of recovering from erroneous initial states, but accuracy degrades when equivalent-circuit-model (ECM) dynamics and noise statistics drift under temperature shifts, aging, and high-C-rate transients.Purely Data-Driven Models (e.g., 1D CNN / LSTM): Expressive under nonlinear regimes, yet lack physical guarantees, exhibit poor out-of-distribution generalization, and require heavy compute for continuous inference.HybriBMS-FPGA resolves this trade-off via a neural-adapted Unscented Kalman Filter (UKF) co-designed on a Xilinx Pynq-Z2 (Zynq-7020) FPGA. Rather than predicting SoC directly, a compact INT8 quantized 1D CNN observes a sliding window ($128 \times 3$) of voltage, current, and temperature $(V, I, T)$ every $K$ samples and outputs bounded log-scale multipliers to dynamically tune the UKF process and measurement noise covariances ($Q, R$). The UKF retains its physics-based prediction-correction loop every sample, guarded by a deterministic Normalized Innovation Squared (NIS) fallback to nominal $(Q, R)$ whenever statistical consistency is violated.Scientific Rigor Note: Numerical hardware/algorithmic results are intentionally omitted from this repository prior to experimental completion. Target metrics listed below represent design goals, not claimed outcomes. All novelty claims are strictly gated pending manual literature verification.🎯 Core Contributions & Novelty ScopeBounded Adaptation with Deterministic Fallback: Clamped log-scale $Q/R$ modulation protected by real-time innovation consistency (NIS) checks—directly answering "what happens when the neural network is wrong?"Adaptation-Rate Accuracy vs. Energy Trade-off: Systematic sweep of the CNN execution interval ($K$) decouples high-frequency physical tracking (every sample) from lower-frequency covariance adaptation (every $K$ samples).Fixed-Point UKF Numerical Study: Empirical evaluation of failure rates, covariance positive-definiteness, and accuracy across word lengths (INT16, INT24, INT32) and Cholesky factorization strategies.Plateau-Aware LFP Reporting: Explicit SoC error characterization near flat open-circuit-voltage (OCV) plateau edges alongside global RMSE, MAE, and convergence time.🏗 System ArchitectureThe estimator is partitioned into two decoupled hardware cores on the Zynq-7020 programmable logic (PL), driven via AXI4-Stream / UART from the ARM host (PS):Dataset Replay (PC / Pynq ARM, Jupyter)
-      │  V, I, T samples (AXI4-Stream / UART)
-      ▼
-┌─────────────────────────── Zynq-7020 (Pynq-Z2) ───────────────────────────┐
-│  Input Buffer + Normalization (using training-set constants only)          │
-│                                                                            │
-│     Every K samples                             Every sample               │
-│  ┌──────────────────────────┐             ┌───────────────────────────┐    │
-│  │ TPU-Inspired 1D Systolic │             │ Fixed-Point UKF Datapath  │    │
-│  │ MAC Array (8 / 16 PE)    │             │ 3-State 2-RC ECM, OCV LUT │    │
-│  │ INT8 Weight-Stationary   │             │ Cholesky, Sigma Points,   │    │
-│  │ Conv1D → ReLU → Pool     │             │ Kalman Gain Update        │    │
-│  │ (BRAM-stored weights)    │             └─────────────┬─────────────┘    │
-│  └────────────┬─────────────┘                           │                  │
-│               │   Bounded Q/R multipliers               │                  │
-│               └────────────────────────────────────────►│                  │
-│                                                         ▼                  │
-│                                          NIS Consistency Check             │
-│                                    (Fallback to nominal Q, R if invalid)   │
-│                                                         │                  │
-│                                                         ▼                  │
-│                                                   SoC Estimate             │
-└────────────────────────────────────────────────────────────────────────────┘
-      │
-      ▼
-Jupyter Dashboard + Physical Power/Energy Log (Supply-Rail / INA Sensor)
-Key Architectural DecisionsWeight-Stationary 1D Systolic Array: Reuses a configurable 8- or 16-PE INT8 MAC array across all Conv1D layers via per-layer descriptors (channels, kernel width, bit shifts).Decoupled Datapaths: The CNN accelerator and UKF remain separate cores; Cholesky decomposition and division operations are poorly matched to a systolic MAC array, and a 3-state 2-RC UKF is compact on FPGA.End-to-End Verification Chain: FP32 Reference (MATLAB/PyTorch) → Quantized Software Model → HLS/RTL Simulation → On-Board Pynq-Z2 Execution (sample-by-sample tolerance checks).📊 Datasets & Benchmarking ProtocolWhy 2 Core Datasets + 1 Targeted Aging Dataset?For per-chemistry BMS estimation (separate weights and OCV lookup tables per chemistry), pooling 5–6 unrelated datasets does not increase training samples for a single chemistry—it multiplies preprocessing and calibration overhead. Rigorous academic evaluation prioritizes chemistry diversity, ambient temperature coverage, dynamic drive profiles, and strictly leakage-free splits over raw dataset count.Accordingly, HybriBMS-FPGA adopts 2 core datasets plus 1 targeted multi-cell aging dataset (3 total), contextualized against major public benchmarks below:DatasetChemistry & Form FactorScale & Temp CoverageDrive Profiles & TestsRole in HybriBMS-FPGACALCE A123LFP (A123 / SP20)Multi-temp (subset-dependent; verify exact folder)DST, FUDS, US06, BJDSTUse (Primary): OCV LUT, 2-RC ECM, UKF, INT8 CNN, LFP plateau-edge stress testMcMaster LG 18650HG2 (DOI)NMC, 3.0 Ah (18650)1 fresh cell; $-20^\circ\text{C}$ to $40^\circ\text{C}$ (6 temps)HPPC, C/20, UDDS, HWFET, LA92, US06, Mixed 1–8Use (Core Cross-Chemistry): Wide temperature shift validation across unseen drive cyclesWheeler et al. (2025, Sci. Data) (DOI)LFP (A123), 1.1 Ah (18650)20 cells; aged up to ~40% capacity lossWLTP drive cycles + periodic RPTs/EISUse (Recommended Aging Upgrade): Same LFP chemistry; enables genuine cell-wise splits & real agingStanford SECL INR21700-M50T (osf.io/qsabn)NMC (LG Chem), 4.85 Ah (21700)10 cells; fixed $23^\circ\text{C}$ (23 mo)UDDS (80%→20%), C/4–3C CC-CV, RPTsAlternative / Excluded: Strong multi-cell NMC aging, but lacks cold-temperature coverageUW–Madison Panasonic 18650PFNCA, 2.9 Ah (18650)1 cell; $-20^\circ\text{C}$ to $25^\circ\text{C}$US06, HWFET, UDDS, LA92, custom NN cycleAlternative / Excluded: Classic cold benchmark; redundant alongside LG 18650HG2CALCE INR 18650-20RNMC, 2.0 Ah (18650)Small set; $0^\circ\text{C}$ to $45^\circ\text{C}$DST, FUDS, US06, BJDSTExcluded: Older protocol and narrower thermal range than McMaster LG 18650HG2Geslin et al. (2025, Nature Energy) (DOI)SiO$_x$–graphite / NCA92 cells; 24 mo47 dynamic discharge profiles + RPTsCited Only: Large-scale lifetime/degradation benchmark; outside edge SoC scopeOxford Degradation / NASA PCoEPouch / CylindricalMulti-cell agingConstant-current / characterizationExcluded: Primarily SoH/aging; published Oxford release omits dynamic drive cyclesCritical Methodological Caveat: The McMaster LG 18650HG2 dataset originates from a single brand-new 3.0 Ah cell. Therefore, McMaster evaluations strictly enforce cycle-level and temperature-level splits—never cell-level or aging claims. Real aging and unseen-cell generalization are addressed exclusively via Wheeler et al. (2025) (or explicitly labeled synthetic fade if time-constrained).Leakage-Free Split ProtocolOverlapping sliding windows ($128 \times 3$) are never randomly shuffled across train/validation/test sets. Normalization constants $(\mu, \sigma)$ are computed strictly from the training split.CALCE A123 (LFP): Train/Val on DST, FUDS (and BJDST where available); Hold out US06 and at least one extreme ambient temperature (e.g., cold $0^\circ\text{C}$) for testing.McMaster LG 18650HG2 (NMC): Train/Val on UDDS, HWFET, LA92; Hold out US06 and Mixed drive cycles across ambient temperatures.Wheeler et al. (2025, LFP Aging): Hold out entire physical cells unseen during training, spanning fresh to end-of-life capacity fade.🧪 Experimental Methodology & BaselinesBaselines to BeatAll methods are evaluated under identical splits across stress conditions (wrong initial SoC, sub-zero temperature shift, sensor noise injection, and aged cells):UKF-Only (fixed nominal $Q, R$)CNN-Only (1D CNN regressing SoC directly)Fixed Hybrid (static averaged UKF + CNN output)Innovation-Adaptive UKF (non-neural classical adaptation)MLE-Adaptive UKF (Maximum Likelihood Estimation inside UKF)BP-Assisted Adaptive Kalman Filter (neural software baseline)Evaluation Metrics & Working TargetsAlgorithmic MetricsHardware MetricsSoC RMSE (target: $<2.0\%$)Compute latency per estimate (target: $<1\text{ ms}$)SoC MAE (target: $<1.5\%$)Measured energy per estimate (physical rail/INA meter, idle ARM subtracted)Max Absolute Error (target: $<5.0\%$)Operating frequency $F_{\max}$ (target: $\ge 100\text{ MHz}$)Error near LFP voltage plateau edgesUtilization: LUT, FF, DSP, BRAM (vs. 8/16 PE & precision)Convergence time from wrong initial SoC (s)Fixed-point UKF failure rate across word lengthsOut of ScopeState-of-Health (SoH) estimation as a primary contribution, thermal modeling/prediction, fault injection/diagnosis, shared CNN/UKF MAC engine (stretch goal only), cell balancing, cloud telemetry, and CAN bus integration.🗓 Execution Roadmap & Decision GatesWeekCore TasksDeliverableGate1Manual literature search (Scholar, IEEE Xplore, Scopus)Gap confirmation tableGO / NO-GO2A123 preprocessing, OCV LUT, 2-RC ECM, MATLAB UKFUKF RMSE & convergence plots—3$128 \times 3$ windowing, FP32 1D CNN, $Q/R$ training strategyCNN-only baseline RMSE—4Adaptive loop: CNN outputs bounded $Q/R$ multipliersFull ablation table vs. baselinesGO / NO-GO5Quantization (INT16→INT8), UKF bit-width sweep, RTL vs. HLSAccuracy vs. precision table—61D systolic MAC array (8/16 PE), simulation & synthesisSim & synthesis report—7Fixed-point UKF datapath & Pynq-Z2 board integrationBoth cores running on PL—8PYNQ overlay, physical power metering, demo & draftLive SoC demo + paper draft—Gate 1 (Week 1): If prior work already combines CNN-adapted Kalman filtering on FPGA with quantization and measured energy, reposition the central claim before hardware implementation.Gate 2 (Week 4): Adaptive estimator must outperform UKF-only and innovation-adaptive UKF on stress cases; otherwise pivot to fallback claims (uncertainty-aware fusion, mixed-precision architecture study).🛠 Tech StackLayerToolsBattery Modeling & ReferenceMATLAB / SimulinkDeep Learning & QATPython, PyTorch (Differentiable UKF + INT8 QAT)Hardware DesignVitis HLS and/or SystemVerilogFPGA ImplementationVivado (Block Design, AXI, Synthesis, Timing)Target Platform & HostXilinx Pynq-Z2 (Zynq-7020), PYNQ, Jupyter, UART / AXI4-StreamPower MeasurementPhysical supply-rail meter / INA-series sensor📂 Repository StructureHybriBMS-FPGA/
-├── data/                   # Raw/processed links & split manifests (no large binaries tracked)
-│   ├── calce_a123/
-│   ├── mcmaster_lg_hg2/
-│   └── wheeler_2025_lfp/
-├── matlab/                 # OCV LUT extraction, 2-RC ECM fitting, FP32 UKF reference
-├── ml/                     # PyTorch windowing, 1D CNN, differentiable UKF, INT8 QAT
-│   ├── baselines/          # UKF-only, CNN-only, IAUKF, MLE-UKF, BP-AKF
-│   └── sweeps/             # Word-length (INT16/24/32) & update interval (K) sweeps
-├── hardware/               # Vitis HLS / SystemVerilog sources & testbenches
-│   ├── systolic_cnn/       # 8/16 PE weight-stationary 1D systolic MAC array
-│   └── fixed_ukf/          # 3-state 2-RC fixed-point UKF datapath + NIS fallback
-├── vivado/                 # Block design scripts, constraints (.xdc), synthesis reports
-├── pynq/                   # Overlay bitstreams (.bit/.hwh), Jupyter demo & power logger
-├── docs/                   # Project brief, literature gap table, architecture diagrams
-└── README.md
-📜 Citation & Target VenuesThis repository supports manuscript preparation targeting IEEE Access, IEEE TVLSI, or FPL. A BibTeX entry will be added upon preprint/publication release.@misc{hybribms_fpga_2026,
-  title  = {HybriBMS-FPGA: Neural-Adapted Unscented Kalman Filtering with a Quantized 1D-CNN Accelerator on FPGA for Real-Time Lithium-Ion State-of-Charge Estimation},
-  year   = {2026},
-  note   = {Scope-locked research repository (v1.0)}
-}
+
+**Neural-adapted Unscented Kalman Filter with a quantized 1D-CNN accelerator on FPGA for real-time Li-ion State-of-Charge estimation**
+
+![Status](https://img.shields.io/badge/status-in%20development-orange)
+![Board](https://img.shields.io/badge/board-Pynq--Z2%20(Zynq--7020)-blue)
+![CNN](https://img.shields.io/badge/CNN-INT8-green)
+
+A small CNN does **not** predict SoC. It tells a physics-based filter how much to trust its battery model and its voltage sensor, within hard limits, with a fallback if it gets this wrong.
+
+> **Status:** work in progress. No results are reported yet. Numbers marked *target* are design goals.
+
+[Why](#why) · [Architecture](#architecture) · [Method](#method) · [Data](#datasets-and-splits) · [Evaluation](#evaluation) · [Roadmap](#roadmap) · [Layout](#repository-layout)
+
+---
+
+## Why
+
+| Approach | Strength | Weakness |
+|---|---|---|
+| Coulomb counting | Very cheap | Drifts, and never corrects a wrong initial SoC |
+| Fixed-noise UKF | Physics-based, recovers from bad initial states | Degrades as temperature, load and aging shift the model |
+| Data-only network | Learns nonlinear behavior | No physical structure, may fail on unseen conditions |
+| **CNN-adapted UKF** (this project) | Keeps the UKF loop, adapts its noise covariances | To be measured |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    D["Dataset replay<br/>PC / Pynq ARM"] -->|"V, I, T"| B["Input buffer +<br/>normalization"]
+    subgraph PL["Zynq-7020 programmable logic"]
+        B -->|"every K samples"| C["1D systolic MAC array<br/>8/16 PE, INT8 CNN"]
+        B -->|"every sample"| U["Fixed-point UKF<br/>3-state 2-RC + OCV LUT"]
+        C -->|"bounded Q/R multipliers"| U
+        U -->|"innovation, S"| N["NIS monitor"]
+        N -->|"fallback to Q0, R0"| U
+    end
+    U --> O["SoC estimate"]
+    O --> J["Jupyter dashboard"]
+```
+
+- **Two separate cores.** Cholesky and division do not map well to a MAC array, and a 3-state UKF is small.
+- **Two rates.** The UKF runs every sample. The CNN runs every `K` samples, and `K` is swept to trade accuracy against energy.
+- **Weight-stationary array.** One PE array runs every Conv1D layer using a per-layer descriptor.
+
+## Method
+
+### Battery model
+
+State $x = [\mathrm{SoC},\ V_1,\ V_2]^T$, input current $I$ (positive = discharge), measured terminal voltage $V_t$.
+
+$$x_k = \mathrm{diag}(1, a_1, a_2)\,x_{k-1} + \begin{bmatrix} -\eta\,\Delta t / (3600\,C_n) \\ R_1(1-a_1) \\ R_2(1-a_2) \end{bmatrix} I_{k-1} + w_{k-1}, \qquad a_i = e^{-\Delta t/(R_i C_i)}$$
+
+$$V_{t,k} = \mathrm{OCV}(\mathrm{SoC}_k) - V_{1,k} - V_{2,k} - R_0 I_k + v_k$$
+
+### Bounded adaptation
+
+The CNN reads a causal $128 \times 3$ window of $(V, I, T)$ and outputs $z \in \mathbb{R}^2$:
+
+$$(m_Q, m_R) = \exp\big(g_{\max}\tanh z\big), \qquad Q_k = m_Q Q_0, \quad R_k = m_R R_0$$
+
+With $g_{\max} = \ln 10$ (initial choice), both multipliers stay within $[0.1,\ 10]$.
+
+### Fallback
+
+The Normalized Innovation Squared, $\epsilon_k = \nu_k^2 / S_k$, is averaged over a window. If it leaves a two-sided band calibrated on validation data, the filter returns to $(Q_0, R_0)$, with hysteresis to avoid chattering. The state and covariance are not reset.
+
+### Verification chain
+
+FP64 MATLAB → FP32 PyTorch → bit-accurate fixed-point model → HLS/RTL simulation → board, compared sample by sample.
+
+## Datasets and splits
+
+| Dataset | Cell | Role |
+|---|---|---|
+| [CALCE A123](https://calce.umd.edu/battery-data) | LFP | Primary: OCV, ECM, UKF, CNN training |
+| [McMaster LG 18650HG2](https://doi.org/10.17632/cp3473x7xv.3) | NMC, 3.0 Ah | Cross-chemistry and temperature (−20 to 40 °C) |
+| [Wheeler et al. 2025](https://doi.org/10.57745/olbxkt) | LFP, 1.1 Ah | Aging and unseen cells (3–6 cells) |
+
+| Dataset | Train | Validation | Test |
+|---|---|---|---|
+| CALCE A123 | DST, FUDS (nominal temps) | BJDST | US06 + held-out cold temperature |
+| McMaster | UDDS, HWFET, LA92 | Mixed 1–2 | US06, Mixed 3–8 (all temps) |
+| Wheeler | 70% of cells | 15% of cells | 15% of cells, unseen |
+
+**Leakage rules**
+- Split by cycle, temperature or physical cell **before** windowing.
+- Compute normalization constants from training data only.
+- McMaster is a single fresh cell, so it supports no aging or unseen-cell claims.
+- "Cross-chemistry" means the same architecture with separate weights and OCV tables for each chemistry.
+
+Raw data is not committed. See `data/` for split manifests and checksums.
+
+## Evaluation
+
+**Stress cases:** wrong initial SoC, cold, aged cells, noisy sensors.
+
+**Baselines**
+1. UKF with fixed Q/R
+2. CNN-only SoC estimator
+3. Fixed hybrid (averaged outputs)
+4. Innovation-adaptive UKF
+5. MLE-adaptive UKF
+6. BP-assisted adaptive Kalman filter
+
+| Metric | Target |
+|---|---|
+| SoC RMSE | < 2% |
+| SoC MAE | < 1.5% |
+| SoC max error | < 5% |
+| Compute latency per estimate | < 1 ms |
+| Clock frequency | ≥ 100 MHz |
+
+Also reported: error near LFP plateau edges, convergence time, measured energy per estimate (physical meter, idle ARM power subtracted), and LUT/FF/DSP/BRAM use.
+
+**Studies**
+- Accuracy versus energy as `K` varies
+- Fixed-point UKF accuracy and failure rate across INT16/24/32 and Cholesky strategies
+
+## Roadmap
+
+- [ ] Literature gap check (go / no-go)
+- [ ] Preprocessing, OCV LUT, 2-RC ECM, MATLAB UKF
+- [ ] FP32 1D CNN baseline
+- [ ] Bounded Q/R adaptation and ablation (go / no-go)
+- [ ] INT8 quantization-aware training and UKF bit-width sweep
+- [ ] 1D systolic MAC array (HLS or RTL)
+- [ ] Fixed-point UKF and Pynq-Z2 integration
+- [ ] Energy measurement, live demo, paper draft
+
+## Repository layout
+
+Planned structure:
+
+```text
+HybriBMS-FPGA/
+├── data/        # download scripts, split manifests, checksums
+├── matlab/      # OCV LUT, ECM fitting, reference UKF
+├── ml/          # windowing, CNN, differentiable UKF, QAT, baselines
+├── hardware/    # systolic CNN and fixed-point UKF, with testbenches
+├── vivado/      # block design, constraints, reports
+├── pynq/        # overlay, notebooks, power logger
+└── docs/        # project brief, study manual, literature table
+```
+
+## Tech stack
+
+MATLAB/Simulink · Python · PyTorch · Vitis HLS / SystemVerilog · Vivado · PYNQ · Jupyter
+
+## Scope
+
+Not covered: SoH estimation as a contribution, thermal prediction, fault detection, cell balancing, cloud or CAN. A shared CNN/UKF MAC engine is a stretch goal.
